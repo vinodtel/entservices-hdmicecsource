@@ -23,4 +23,4 @@ HdmiCec:
   command: remove_device
   description: Remove an HDMI CEC device from the device map
   device:
-    name: "GameConsole"
+    name: "SAMSUNG"

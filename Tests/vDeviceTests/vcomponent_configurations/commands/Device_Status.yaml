@@ -23,6 +23,6 @@ HdmiCec:
   command: update_device_status
   description: Updates the status of an HDMI CEC device
   device:
-    name: "GameConsole"
+    name: "SAMSUNG"
     power_status: "off"
     fault: yes

@@ -260,10 +260,8 @@ def run_suite(suite_name, selected_tests=None):
         log_info(f"\n{'='*60}")
         log_info(f"Running: {tc_name}")
         log_info(f"{'='*60}")
-        captured = io.StringIO()
         activated_callsigns = []
         result = False
-        sys.stdout = captured
         try:
             plugins_ready = True
             if auto_activate:
@@ -295,9 +293,6 @@ def run_suite(suite_name, selected_tests=None):
                     result = False
             finally:
                 sys.stdout = original_stdout
-
-        output = captured.getvalue()
-        print(output, end="")
 
         if result == SKIPPED:
             skipped += 1

@@ -23,7 +23,7 @@ HdmiCec:
   command: add_device
   description: Add a new HDMI CEC device to the device map
   device:
-    name: "GameConsole"
+    name: "SAMSUNG"
     parent: "VTV"
     language: "eng"
     cec_version: "1.4"

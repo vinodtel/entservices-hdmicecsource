@@ -192,37 +192,36 @@ def deactivate_plugin(callsign, timeout_seconds=40):
     return False
 
 def send_curl_command(curl_command):
-    '''This function is used to send the curl commands to get the output response using os module'''
+    '''Run a curl command (argument list from HdmiCECSource_Curl) via subprocess and
+    return the JSON response line as a string.
+    Returns "< No response from WPEFramework >" when no JSON line is received.
+    '''
     output_response = ""
     try:
-        # Respect endpoint overrides even when legacy curl strings hardcode localhost.
-        if WPEFRAMEWORK_JSONRPC_URL:
-            curl_command = curl_command.replace(
-                "http://127.0.0.1:9998/jsonrpc", WPEFRAMEWORK_JSONRPC_URL
-            )
+        result = subprocess.run(
+            curl_command,
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
 
-        # Send the curl command using os.system module
-        response = os.popen(curl_command)
-
+        response = result.stdout or ""
         # Find the line that is a valid JSON for extracting only the json response
-        for line in response.readlines():
+        for line in response.splitlines():
             try:
-                # Try to parse the current line as JSON
                 json.loads(line)
                 output_response = line
-                # Exit the loop as we found the JSON line
                 break
             except json.JSONDecodeError:
-                # If current line is not a valid JSON, just pass and continue with the next line
                 pass
 
-        # Check the output response and add a message if the obtained output response is null
+        # Add a message when the obtained output response is empty
         if len(output_response) < 5:
             output_response = "< No response from WPEFramework >"
     except Exception as exc:
-        print(f"Inside Utils.py : Exception in send_curl_command function: {exc}")
+        log_error(f"Inside Utils.py : Exception in send_curl_command function: {exc}")
     finally:
-        # Return the output json response of given curl command as a string
         return output_response
 
 
@@ -235,12 +234,14 @@ def send_vcomponent_command(yaml_file_path):
     '''
     def _post_file(path_to_post):
         cmd = [
-            "curl", "-sS", "-w", "\n%{http_code}",
+            "curl", "-vv", "-sS", "-w", "\n%{http_code}",
             "-X", "POST",
             "-H", "Content-Type: application/x-yaml",
             "--data-binary", f"@{path_to_post}",
             VCOMPONENT_API_URL,
         ]
+
+        log_info(f"Executing curl command: {' '.join(cmd)}")
 
         result = subprocess.run(
             cmd,
@@ -365,3 +366,311 @@ def send_vcomponent_command(yaml_file_path):
     except Exception as exc:
         print(f"Inside Utils.py : Exception in send_vcomponent_command: {exc}")
         return 0, ""
+
+LA_DEVICETYPE = [
+    {"LA": "0", "device_type": "TV"},
+    {"LA": "1", "device_type": "Recorder"},
+    {"LA": "2", "device_type": "Recorder"},
+    {"LA": "3", "device_type": "Tuner"},
+    {"LA": "4", "device_type": "Playback"},
+    {"LA": "5", "device_type": "AudioSystem"},
+    {"LA": "6", "device_type": "Tuner"},
+    {"LA": "7", "device_type": "Tuner"},
+    {"LA": "8", "device_type": "Playback"},
+    {"LA": "9", "device_type": "Recorder"},
+    {"LA": "A", "device_type": "Tuner"},
+    {"LA": "B", "device_type": "Playback"},
+    {"LA": "C", "device_type": "Reserved"},
+    {"LA": "D", "device_type": "Reserved"},
+    {"LA": "E", "device_type": "Reserved"},
+]
+
+# Payload template mirroring vcomponent_configurations/commands/Device_Add.yaml.
+# Only device.name, device.parent, device.device_type and device.port_id are
+# parameterised; all other fields keep the values from the YAML.
+DEVICE_ADD_YAML_TEMPLATE = '''HdmiCec:
+  command: add_device
+  description: Add a new HDMI CEC device to the device map
+  device:
+    name: "{name}"
+    parent: "{parent}"
+    language: "eng"
+    cec_version: "1.4"
+    device_type: "{device_type}"
+    power_status: "on"
+    fault: no
+    port_id: {port_id}
+    number_of_ports: 0
+    active_source: false
+'''
+
+
+def add_device(device_name, device_parent, device_type, port_id):
+    '''Add a device to the vcomponent network via the RAFT API (VCOMPONENT_API_URL).
+
+    Builds the payload from DEVICE_ADD_YAML_TEMPLATE (a copy of Device_Add.yaml)
+    and posts it using send_vcomponent_command().
+
+    Args:
+        device_name (str): device.name
+        device_parent (str): device.parent
+        device_type (str): device.device_type
+        port_id (int): device.port_id
+
+    Returns:
+        True on success (HTTP 200), False otherwise.
+    '''
+    try:
+        modified_content = DEVICE_ADD_YAML_TEMPLATE.format(
+            name=device_name,
+            parent=device_parent,
+            device_type=device_type,
+            port_id=port_id,
+        )
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".yaml",
+            prefix="Device_Add_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(modified_content)
+            tmp_path = tmp.name
+        
+        try:
+            # Send the YAML via vComponent API
+            http_code, body = send_vcomponent_command(tmp_path)
+            log_info(f"add_device({device_name}): HTTP {http_code}  {body}")
+            return http_code == 200
+        finally:
+            # Clean up the temporary file
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(f"Inside Utils.py : Exception in add_device: {exc}")
+        return False
+
+# Payload template mirroring vcomponent_configurations/commands/Device_Report_Physical_Addr.yaml.
+DEVICE_REPORT_PHYSICAL_ADDR_YAML_TEMPLATE = '''HdmiCec:
+  command: cec_message
+  message:
+    user_defined: true
+    # Header byte 0x5F: initiator=5 (AudioSystem), destination=0xF (broadcast)
+    # Opcode  0x84: ReportPhysicalAddress
+    # Physical address 2.0.0.0 (port 2 on VTV), device type 0x05 (AudioSystem)
+    payload: ["0x{device_type}F", "0x84", "0x{phy_port}0", "0x00", "0x0{device_type}"]
+'''
+
+def report_physical_addr(device_type, phy_port):
+    '''Report the physical address of the HDMI CEC device via the RAFT API (VCOMPONENT_API_URL).
+
+    Builds the payload from DEVICE_REPORT_PHYSICAL_ADDR_YAML_TEMPLATE (a copy of
+    Device_Report_Physical_Addr.yaml) and posts it using send_vcomponent_command().
+
+    Returns:
+        True on success (HTTP 200), False otherwise.
+    '''
+    try:
+        modified_content = DEVICE_REPORT_PHYSICAL_ADDR_YAML_TEMPLATE.format(
+            device_type=device_type,
+            phy_port=phy_port,
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".yaml",
+            prefix="Device_Report_Physical_Addr_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(modified_content)
+            tmp_path = tmp.name
+
+        try:
+            http_code, body = send_vcomponent_command(tmp_path)
+            log_info(f"report_physical_addr: HTTP {http_code}  {body}")
+            return http_code == 200
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(f"Inside Utils.py : Exception in report_physical_addr: {exc}")
+        return False
+
+SET_OSD_YAML_TEMPLATE = '''HdmiCec:
+  command: cec_message
+  description: Trigger process(SetOSDName) from DENON (LA=2) - name "DENON"
+  message:
+    user_defined: true
+    # Header 0x2F: initiator=2, destination=0xF (broadcast)
+    # Opcode 0x47: SetOSDName  "DENON" = 0x44 0x45 0x4E 0x4F 0x4E
+    payload: ["0x{la}F", "0x47", {name_bytes}]
+'''
+
+def set_OSD(la, name):
+    '''Set the OSD name of the HDMI CEC device via the RAFT API (VCOMPONENT_API_URL).
+
+    Builds the payload from SET_OSD_YAML_TEMPLATE (a copy of
+    SetOSDName.yaml) and posts it using send_vcomponent_command().
+
+    Returns:
+        True on success (HTTP 200), False otherwise.
+    '''
+    try:
+        name_bytes = ", ".join(f"0x{ord(c):02X}" for c in name)
+        modified_content = SET_OSD_YAML_TEMPLATE.format(
+            la=la,
+            name_bytes=name_bytes
+        )
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".yaml",
+            prefix="SetOSDName_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(modified_content)
+            tmp_path = tmp.name
+
+        try:
+            http_code, body = send_vcomponent_command(tmp_path)
+            log_info(f"set_OSD: HTTP {http_code}  {body}")
+            return http_code == 200
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(f"Inside Utils.py : Exception in set_OSD: {exc}")
+        return False
+
+# Payload template mirroring vcomponent_configurations/commands/Device_Remove.yaml.
+# Only device.name is parameterised.
+DEVICE_REMOVE_YAML_TEMPLATE = '''HdmiCec:
+  command: remove_device
+  description: Remove an HDMI CEC device from the device map
+  device:
+    name: "{name}"
+'''
+
+
+def remove_device(device_name):
+    '''Remove a device from the vcomponent network via the RAFT API (VCOMPONENT_API_URL).
+
+    Builds the payload from DEVICE_REMOVE_YAML_TEMPLATE (a copy of
+    Device_Remove.yaml) and posts it using send_vcomponent_command().
+
+    Args:
+        device_name (str): device.name
+
+    Returns:
+        True on success (HTTP 200), False otherwise.
+    '''
+    try:
+        content = DEVICE_REMOVE_YAML_TEMPLATE.format(name=device_name)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".yaml",
+            prefix="Device_Remove_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        try:
+            http_code, body = send_vcomponent_command(tmp_path)
+            log_info(f"remove_device({device_name}): HTTP {http_code}  {body}")
+            return http_code == 200
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(f"Inside Utils.py : Exception in remove_device: {exc}")
+        return False
+
+DEVICE_STATUS_YAML_TEMPLATE = '''HdmiCec:
+  command: update_device_status
+  description: Updates the status of an HDMI CEC device
+  device:
+    name: "{name}"
+    power_status: "{power_status}"
+    fault: yes
+'''
+
+def update_device_status(device_name, power_status):
+    '''Update the status of a device via the vcomponent network using the RAFT API (VCOMPONENT_API_URL).
+
+    Builds the payload from DEVICE_STATUS_YAML_TEMPLATE (a copy of
+    Device_Status.yaml) and posts it using send_vcomponent_command().
+
+    Args:
+        device_name (str): device.name
+        power_status (str): device.power_status
+
+    Returns:
+        True on success (HTTP 200), False otherwise.
+    '''
+    try:
+        content = DEVICE_STATUS_YAML_TEMPLATE.format(name=device_name, power_status=power_status)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".yaml",
+            prefix="Device_Status_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        try:
+            http_code, body = send_vcomponent_command(tmp_path)
+            log_info(f"update_device_status({device_name}, {power_status}): HTTP {http_code}  {body}")
+            return http_code == 200
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as exc:
+        log_error(f"Inside Utils.py : Exception in update_device_status: {exc}")
+        return False
+
+def parse_result(curl_response):
+    '''Parse a JSON-RPC curl response string and return the 'result' value.
+    Returns None on transport/parse error or when no result field is present.
+    '''
+    if not curl_response or curl_response.startswith("< No response"):
+        return None
+    try:
+        body = json.loads(curl_response)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(body, dict) or "result" not in body:
+        return None
+    return body.get("result")
+
+
+def is_ok(curl_response):
+    '''Return True if a JSON-RPC response is valid JSON containing a 'result'
+    key (even when null) and no 'error' field.
+    '''
+    if not curl_response or curl_response.startswith("< No response"):
+        return False
+    try:
+        body = json.loads(curl_response)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    return "result" in body and "error" not in body
